@@ -13,6 +13,60 @@ private enum PushedCodeState {
     @TaskLocal static var handled = false
 }
 
+enum GrandSlamResponseClassifier {
+    static func authenticationError(for code: Int, message: String?) -> any Error {
+        switch code {
+        case GrandSlamAuthErrorCodes.anisetteIdentityMismatch:
+            return AnisetteIdentityMismatchError()
+        case GrandSlamAuthErrorCodes.incorrectCredentials:
+            return DeveloperPortalError.incorrectCredentials(cause: message)
+        case GrandSlamAuthErrorCodes.appSpecificPasswordRequired,
+             GrandSlamAuthErrorCodes.appSpecificPasswordRequiredFallback:
+            return DeveloperPortalError.appSpecificPasswordRequired(cause: message)
+        case GrandSlamAuthErrorCodes.incorrectVerificationCode:
+            return DeveloperPortalError.incorrectVerificationCode(cause: message)
+        default:
+            return ServerError.underlyingError(code: code, message: message ?? "Authentication failed")
+        }
+    }
+
+    static func authenticationType(from response: [String: any Sendable]) -> String? {
+        let status = response["Status"] as? [String: any Sendable]
+        return (status?["au"] as? String)
+            ?? (response["au"] as? String)
+            ?? ((status?["hsc"] as? Int) == 409 ? "pushedCode" : nil)
+    }
+
+    static func clientDictionary(from anisetteData: AnisetteData, service: String) -> [String: any Sendable] {
+        [
+            "bootstrap": true,
+            "icscrec": true,
+            "pbe": false,
+            "prkgen": true,
+            "svct": service,
+            "loc": anisetteData.locale,
+            "X-Apple-Locale": anisetteData.locale,
+            "X-Apple-I-MD": anisetteData.oneTimePassword,
+            "X-Apple-I-MD-M": anisetteData.machineID,
+            "X-Mme-Device-Id": anisetteData.deviceID,
+            "X-Apple-I-MD-LU": anisetteData.localUserID,
+            "X-Apple-I-MD-RINFO": anisetteData.routingInfo,
+            "X-Apple-I-SRL-NO": anisetteData.serialNumber,
+            "X-Apple-I-Client-Time": anisetteData.clientTime,
+            "X-Apple-I-TimeZone": anisetteData.timeZone
+        ]
+    }
+
+    static func addingClientDictionary(
+        _ clientDictionary: [String: any Sendable],
+        to parameters: [String: any Sendable]
+    ) -> [String: any Sendable] {
+        var parameters = parameters
+        parameters["cpd"] = clientDictionary
+        return parameters
+    }
+}
+
 public extension DeveloperPortal {
 
     func authenticate(appleID unsanitizedAppleID: String,
@@ -27,23 +81,10 @@ public extension DeveloperPortal {
         debugLog("[SideSign] Starting authenticate...")
         verboseLog("[SideSign] Authenticating Apple ID: \(sanitizedAppleID)")
 
-        let clientDictionary: [String: any Sendable] = [
-            "bootstrap": true,
-            "icscrec": true,
-            "pbe": false,
-            "prkgen": true,
-            "svct": customHeaders.grandSlam.service,
-            "loc": anisetteData.locale,
-            "X-Apple-Locale": anisetteData.locale,
-            "X-Apple-I-MD": anisetteData.oneTimePassword,
-            "X-Apple-I-MD-M": anisetteData.machineID,
-            "X-Mme-Device-Id": anisetteData.deviceID,
-            "X-Apple-I-MD-LU": anisetteData.localUserID,
-            "X-Apple-I-MD-RINFO": anisetteData.routingInfo,
-            "X-Apple-I-SRL-NO": anisetteData.serialNumber,
-            "X-Apple-I-Client-Time": anisetteData.clientTime,
-            "X-Apple-I-TimeZone": anisetteData.timeZone
-        ]
+        let clientDictionary = GrandSlamResponseClassifier.clientDictionary(
+            from: anisetteData,
+            service: customHeaders.grandSlam.service
+        )
 
         guard let srpClient = SRPClient(),
               let publicKey = srpClient.startAuthentication()
@@ -55,13 +96,12 @@ public extension DeveloperPortal {
         verboseLog("[SideSign] SRPClient started. Generated public key A: \(publicKey.hexEncodedString())")
 
         // 1. Send authentication 'init' request
-        let initParameters: [String: any Sendable] = [
+        let initParameters = GrandSlamResponseClassifier.addingClientDictionary(clientDictionary, to: [
             "A2k": publicKey,
-            "cpd": clientDictionary,
             "ps": ["s2k", "s2k_fo"],
             "o": "init",
             "u": sanitizedAppleID
-        ]
+        ])
 
         debugLog("[SideSign] Sending authentication 'init' request...")
         let initResponse = try await sendAuthenticationRequest(parameters: initParameters, anisetteData: anisetteData)
@@ -119,13 +159,12 @@ public extension DeveloperPortal {
         verboseLog("[SideSign] Generated verification message M1: \(verificationMessage.hexEncodedString())")
 
         // 2. Send authentication 'complete' request
-        let completeParameters: [String: any Sendable] = [
+        let completeParameters = GrandSlamResponseClassifier.addingClientDictionary(clientDictionary, to: [
             "c": c,
-            "cpd": clientDictionary,
             "M1": verificationMessage,
             "o": "complete",
             "u": sanitizedAppleID
-        ]
+        ])
 
         let completeResponseDictionary = try await sendAuthenticationRequest(parameters: completeParameters, anisetteData: anisetteData)
         debugLog("[SideSign] SRP complete step finished.")
@@ -192,9 +231,7 @@ public extension DeveloperPortal {
 
         // 2FA auth type
         let statusDictionary = completeResponseDictionary["Status"] as? [String: any Sendable]
-        let authType = (statusDictionary?["au"] as? String)
-           ?? (completeResponseDictionary["au"] as? String)
-           ?? ((statusDictionary?["hsc"] as? Int) == 409 ? "pushedCode" : nil)
+        let authType = GrandSlamResponseClassifier.authenticationType(from: completeResponseDictionary)
         verboseLog("[SideSign] Authentication status type: \(authType ?? "nil")")
 
         let twoFactorAuthContext = TwoFactorAuthContext(
@@ -277,15 +314,14 @@ public extension DeveloperPortal {
             throw DeveloperPortalError.authenticationHandshakeFailed(cause: "Failed to compute apptokens checksum")
         }
 
-        let appTokensParameters: [String: any Sendable] = [
+        let appTokensParameters = GrandSlamResponseClassifier.addingClientDictionary(clientDictionary, to: [
             "app": [app],
             "c": c,
             "checksum": checksum,
-            "cpd": clientDictionary,
             "o": "apptokens",
             "t": idmsToken,
             "u": dsid
-        ]
+        ])
 
         let fetchedToken = try await fetchAuthToken(app: app, parameters: appTokensParameters, sessionKey: sessionKey, anisetteData: anisetteData)
         let session = Session(
@@ -363,17 +399,7 @@ public extension DeveloperPortal {
         if errorCode != 0 {
             let errorDesc = status["em"] as? String
             debugLog("[SideSign] Auth endpoint returned error code \(errorCode): \(errorDesc ?? "No error message")")
-            switch errorCode {
-            case GrandSlamAuthErrorCodes.incorrectCredentials:
-                throw DeveloperPortalError.incorrectCredentials(cause: errorDesc)
-            case GrandSlamAuthErrorCodes.appSpecificPasswordRequired,
-                 GrandSlamAuthErrorCodes.appSpecificPasswordRequiredFallback:
-                throw DeveloperPortalError.appSpecificPasswordRequired(cause: errorDesc)
-            case GrandSlamAuthErrorCodes.incorrectVerificationCode:
-                throw DeveloperPortalError.incorrectVerificationCode(cause: errorDesc)
-            default:
-                throw ServerError.underlyingError(code: errorCode, message: errorDesc ?? "Authentication failed")
-            }
+            throw GrandSlamResponseClassifier.authenticationError(for: errorCode, message: errorDesc)
         }
 
         return dictionary
