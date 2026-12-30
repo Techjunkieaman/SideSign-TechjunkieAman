@@ -8,6 +8,14 @@
 
 import Foundation
 
+public struct AnisetteIdentityMismatchError: Error, LocalizedError, Sendable {
+    public init() {}
+
+    public var errorDescription: String? {
+        "Apple rejected the Anisette identity."
+    }
+}
+
 public enum DeveloperPortalError: Error, LocalizedError, Sendable {
     case unknown(cause: String? = nil)
     case invalidParameters(cause: String)
